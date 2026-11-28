@@ -11,13 +11,28 @@ class TebhosClient {
     this.seq = null;
   }
 
+  varsayilanBasliklar(ekstra = {}) {
+    const kokOrigin = this.baseUrl || 'https://tebhos.com';
+    return {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+      Origin: kokOrigin,
+      Referer: `${kokOrigin}/`,
+      ...ekstra
+    };
+  }
+
   async kesfet() {
     if (!this.baseUrl) {
       return null;
     }
 
     try {
-      const yanit = await fetch(`${this.baseUrl}/.well-known/tebhos`);
+      const yanit = await fetch(`${this.baseUrl}/.well-known/tebhos`, {
+        headers: this.varsayilanBasliklar()
+      });
       if (yanit.ok) {
         const veri = await yanit.json();
         const hamKok = veri.endpoints?.api_public || `${this.baseUrl}/api/v1`;
@@ -43,17 +58,14 @@ class TebhosClient {
 
     const temizKok = this.apiRoot.replace(/\/+$/, '');
     const temizYol = yol.startsWith('/') ? yol : `/${yol}`;
-    const kokOrigin = this.baseUrl || 'https://tebhos.com';
 
     const yanit = await fetch(`${temizKok}${temizYol}`, {
       ...secenekler,
-      headers: {
+      headers: this.varsayilanBasliklar({
         Authorization: `Bot ${this.token}`,
         'Content-Type': 'application/json',
-        Origin: kokOrigin,
-        Referer: `${kokOrigin}/`,
         ...(secenekler.headers || {})
-      }
+      })
     });
 
     if (!yanit.ok) {
