@@ -10,7 +10,13 @@ const botAdi = process.env.BOT_NAME || 'Nexora';
 const prefix = process.env.PREFIX || '!';
 const token = process.env.BOT_TOKEN;
 const baseUrl = (process.env.TEBHOS_BASE_URL || '').trim();
+// Botlar icin ayrilmis adresler (Cloudflare dogrulamasindan gecer, bulut hostinglerde calisir)
+const apiUrl = (process.env.TEBHOS_API_URL || '').trim();
+const gatewayUrlAyari = (process.env.TEBHOS_GATEWAY_URL || '').trim();
 const port = Number(process.env.PORT || 0);
+// Sunucuya yeni giren uyelere otomatik verilecek rol ID'si ve hos geldin kanali ID'si
+const otoRolId = (process.env.AUTO_ROLE_ID || '1576647311407185922').trim();
+const hosGeldinKanalId = (process.env.WELCOME_CHANNEL_ID || '1576647337684500484').trim();
 const adminIdListesi = new Set(
   (process.env.ADMIN_IDS || '')
     .split(',')
@@ -31,7 +37,23 @@ if (!token) {
   process.exit(1);
 }
 
-const client = new TebhosClient({ baseUrl, token, botAdi });
+// Beklenmeyen bir hata botu sessizce dusurmesin
+process.on('unhandledRejection', (sebep) => {
+  console.error(`[${botAdi}] Yakalanmayan promise hatasi:`, sebep);
+});
+process.on('uncaughtException', (hata) => {
+  console.error(`[${botAdi}] Yakalanmayan hata:`, hata);
+});
+
+// Kalici veri klasoru (hostingde disk baglarsan DATA_DIR ile goster)
+const veriKlasoru = process.env.DATA_DIR || __dirname;
+try {
+  fs.mkdirSync(veriKlasoru, { recursive: true });
+} catch (hata) {
+  console.error(`[${botAdi}] Veri klasoru olusturulamadi (${veriKlasoru}):`, hata.message);
+}
+
+const client = new TebhosClient({ baseUrl, apiUrl, token, botAdi });
 const komutlar = new Map();
 const komutKlasoru = path.join(__dirname, 'komutlar');
 const komutDosyalari = fs.readdirSync(komutKlasoru).filter((f) => f.endsWith('.js'));
@@ -66,6 +88,66 @@ async function guvenliApiIstegi(yol, secenekler = {}, denemeSayisi = 0) {
     }
 
     throw hata;
+  }
+}
+
+async function uyeyeRolVer(guildId, userId, roleId) {
+  if (!guildId || !userId || !roleId || !client.apiRoot) return false;
+  try {
+    if (typeof client.uyeRolEkle === 'function') {
+      await client.uyeRolEkle(guildId, userId, roleId);
+    } else if (typeof client.rolVer === 'function') {
+      await client.rolVer(guildId, userId, roleId);
+    } else {
+      await guvenliApiIstegi(`/guilds/${guildId}/members/${userId}/roles/${roleId}`, {
+        method: 'PUT'
+      });
+    }
+    console.log(`[${botAdi}] Oto rol verildi -> Sunucu: ${guildId}, Uye: ${userId}, Rol: ${roleId}`);
+    return true;
+  } catch (hata) {
+    console.error(
+      `[${botAdi}] Oto rol verilemedi (Sunucu: ${guildId}, Uye: ${userId}, Rol: ${roleId}):`,
+      hata?.message || hata
+    );
+    return false;
+  }
+}
+
+async function hosGeldinMesajiGonder(userId, kullaniciVerisi = {}) {
+  if (!hosGeldinKanalId || !userId || !client.apiRoot) return;
+  const etiket = `<@${userId}>`;
+  const mesajMetni = `Hoş geldin ${etiket}! 🎉 Sunucumuza katıldığın için mutluyuz, keyifli sohbetler!`;
+
+  try {
+    await client.mesajGonder(hosGeldinKanalId, { content: mesajMetni });
+    console.log(`[${botAdi}] Hos geldin mesaji gonderildi -> Uye: ${userId}`);
+  } catch (hata) {
+    console.error(`[${botAdi}] Hos geldin mesaji gonderilemedi:`, hata?.message || hata);
+  }
+}
+
+async function yeniUyeGirisiniIsle(veri, donusen = {}) {
+  const uyeVerisi = donusen?.uye || donusen?.member || veri?.member || veri || {};
+  const kullaniciVerisi = uyeVerisi?.user || veri?.user || donusen?.user || {};
+  const guildId = String(
+    donusen?.sunucuId || donusen?.guildId || veri?.guild_id || uyeVerisi?.guild_id || ''
+  ).trim();
+  const userId = String(
+    donusen?.kullaniciId || donusen?.userId || kullaniciVerisi?.id || uyeVerisi?.user_id || veri?.user_id || ''
+  ).trim();
+
+  if (!guildId || !userId) return;
+  if (kullaniciVerisi?.bot === true || uyeVerisi?.bot === true) return;
+
+  await bekle(400);
+
+  if (otoRolId) {
+    await uyeyeRolVer(guildId, userId, otoRolId);
+  }
+
+  if (hosGeldinKanalId) {
+    await hosGeldinMesajiGonder(userId, kullaniciVerisi);
   }
 }
 
@@ -254,6 +336,30 @@ async function yoneticiMiHesapla(veri) {
   }
 
   return false;
+}
+
+// Yikici komutlar (!kur gibi) icin: yalnizca ADMIN_IDS listesi veya sunucu sahibi
+async function sahipMiHesapla(veri) {
+  const yazarId = veri?.author?.id ? String(veri.author.id) : null;
+  if (!yazarId) return false;
+  if (adminIdListesi.has(yazarId)) return true;
+
+  const sunucuId = veri?.guild_id ? String(veri.guild_id) : null;
+  if (!sunucuId || !client.apiRoot) return false;
+
+  try {
+    let sahipId = sunucuSahibiCache.get(sunucuId);
+    if (!sahipId) {
+      const sunucu = await client.sunucuGetir(sunucuId);
+      if (sunucu?.owner_id) {
+        sahipId = String(sunucu.owner_id);
+        sunucuSahibiCache.set(sunucuId, sahipId);
+      }
+    }
+    return Boolean(sahipId && sahipId === yazarId);
+  } catch {
+    return false;
+  }
 }
 
 function tebhosAksiyonlariOlustur(rawMessage) {
@@ -536,8 +642,16 @@ async function gatewayOlayIsle(paket, aksiyonlar = {}) {
         : await yoneticiMiHesapla(veri)
       : false;
 
+  const sahipMi =
+    paket?.t === 'MESSAGE_CREATE'
+      ? typeof aksiyonlar.sahipMi === 'boolean'
+        ? aksiyonlar.sahipMi
+        : await sahipMiHesapla(veri)
+      : false;
+
   const donusen = client.gatewayOlayiCevir(paket, {
     yoneticiMi,
+    sahipMi,
     ...birlesikAksiyonlar
   });
   if (!donusen) return;
@@ -554,6 +668,11 @@ async function gatewayOlayIsle(paket, aksiyonlar = {}) {
 
   if (donusen.tur === 'RESUMED') {
     console.log(`[${botAdi}] Gateway RESUMED alindi. Seq: ${donusen.seq ?? 0}`);
+    return;
+  }
+
+  if (paket?.t === 'GUILD_MEMBER_ADD' || donusen.tur === 'GUILD_MEMBER_ADD') {
+    await yeniUyeGirisiniIsle(veri, donusen);
     return;
   }
 
@@ -577,12 +696,14 @@ async function gatewayOlayIsle(paket, aksiyonlar = {}) {
 function canliGatewayBaslat(wsUrl) {
   const baglantiAdresi = gatewayUrlHazirla(wsUrl);
   let kalpAtisi = null;
+  let yenidenDenemeSayisi = 0;
 
   const baglan = () => {
     console.log(`[${botAdi}] Gateway WebSocket baglaniyor: ${baglantiAdresi}`);
     const ws = new WebSocket(baglantiAdresi);
 
     ws.on('open', () => {
+      yenidenDenemeSayisi = 0;
       console.log(`[${botAdi}] WebSocket acildi. Identify paketi gonderiliyor...`);
       ws.send(
         JSON.stringify({
@@ -630,8 +751,30 @@ function canliGatewayBaslat(wsUrl) {
         console.log(`[${botAdi}] Kritik kapanma kodu (${kod}); yeniden baglanma durduruldu.`);
         return;
       }
-      console.log(`[${botAdi}] 5 saniye sonra tekrar deneniyor...`);
-      setTimeout(baglan, 5000);
+      yenidenDenemeSayisi += 1;
+      const beklemeMs = Math.min(60000, 5000 * yenidenDenemeSayisi);
+      console.log(`[${botAdi}] ${Math.round(beklemeMs / 1000)} saniye sonra tekrar deneniyor...`);
+      setTimeout(baglan, beklemeMs);
+    });
+
+    ws.on('unexpected-response', (istek, yanit) => {
+      let govde = '';
+      yanit.on('data', (parca) => {
+        if (govde.length < 2000) govde += parca.toString();
+      });
+      yanit.on('end', () => {
+        const cfMi =
+          /just a moment|cloudflare|cf-chl|attention required/i.test(govde) ||
+          String(yanit.headers?.server || '').toLowerCase().includes('cloudflare');
+        console.error(
+          `[${botAdi}] Gateway el sikismasi reddedildi: HTTP ${yanit.statusCode}${
+            cfMi ? ' (CLOUDFLARE_ENGELI: bu hosting IP si engelleniyor olabilir)' : ''
+          }`
+        );
+        // 'unexpected-response' dinlenirken ws el sikismayi kendisi iptal etmez
+        ws.terminate();
+      });
+      yanit.on('error', () => ws.terminate());
     });
 
     ws.on('error', (hata) => {
@@ -694,6 +837,7 @@ function konsolModunuBaslat() {
         },
         {
           yoneticiMi: true,
+          sahipMi: true,
           yanitla: async (yanitMetni) => {
             console.log(`\n[${botAdi}]\n${yanitMetni}\n`);
           },
@@ -733,20 +877,26 @@ function konsolModunuBaslat() {
   console.log(`${botAdi} cekirdegi hazir. ${komutlar.size} komut adi yuklendi.`);
   saglikSunucusunuBaslat();
 
-  if (baseUrl) {
-    try {
-      await client.kesfet();
-      console.log(`[${botAdi}] API kok adresi: ${client.apiRoot}`);
-      const gwBilgi = await client.gatewayBilgiGetir();
-      console.log(`[${botAdi}] Gateway bilgisi:`, gwBilgi);
-      const wsHedef = gwBilgi?.url || client.gatewayUrl;
-      if (wsHedef) {
+  if (baseUrl || apiUrl) {
+    // Basarili olana kadar tekrar dener; surec sessizce kapanmaz
+    for (let deneme = 1; ; deneme++) {
+      try {
+        await client.kesfet();
+        console.log(`[${botAdi}] API kok adresi: ${client.apiRoot}`);
+        const gwBilgi = await client.gatewayBilgiGetir();
+        console.log(`[${botAdi}] Gateway bilgisi:`, gwBilgi);
+        const wsHedef = gatewayUrlAyari || gwBilgi?.url || client.gatewayUrl;
+        if (!wsHedef) throw new Error('Gateway URL donmedi.');
         canliGatewayBaslat(wsHedef);
-      } else {
-        console.log(`[${botAdi}] Gateway URL donmedi.`);
+        break;
+      } catch (hata) {
+        const beklemeMs = Math.min(60000, 5000 * deneme);
+        console.error(
+          `[${botAdi}] Canli baglanti hatasi (deneme ${deneme}): ${hata.message}\n` +
+            `[${botAdi}] ${Math.round(beklemeMs / 1000)} saniye sonra tekrar denenecek...`
+        );
+        await bekle(beklemeMs);
       }
-    } catch (hata) {
-      console.error(`[${botAdi}] Canli baglanti hatasi:`, hata.message);
     }
   } else {
     console.log(`[${botAdi}] TEBHOS_BASE_URL bos; yerel konsol modunda baslatiliyor.`);
